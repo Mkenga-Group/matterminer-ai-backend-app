@@ -2,20 +2,93 @@
 
 const { ChatSession } = require('../models');
 
+const DB_UNAVAILABLE_ERRORS = new Set([
+    'SequelizeConnectionError',
+    'SequelizeConnectionRefusedError',
+    'SequelizeHostNotFoundError',
+    'SequelizeHostNotReachableError',
+    'SequelizeInvalidConnectionError',
+    'SequelizeConnectionTimedOutError',
+    'SequelizeAccessDeniedError'
+]);
+
+/**
+ * Safely normalizes stored or incoming metadata into a plain object.
+ * Handles MySQL/MariaDB drivers that return JSON columns as strings.
+ */
+function normalizeMetadata(raw) {
+    if (!raw) return {};
+    if (typeof raw === 'string') {
+        try {
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+        } catch {
+            return {};
+        }
+    }
+    return typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+/**
+ * Merges existing vault metadata with incoming updates while preserving
+ * controlled workflow keys and allowing explicit null resets.
+ */
+function buildMergedMetadata(existingRaw, incomingRaw) {
+    const existing = normalizeMetadata(existingRaw);
+    const incoming = normalizeMetadata(incomingRaw);
+
+    return {
+        ...existing,
+        ...incoming,
+        chat_history: incoming.chat_history !== undefined
+            ? incoming.chat_history
+            : (existing.chat_history || []),
+        event_draft: incoming.event_draft !== undefined
+            ? incoming.event_draft
+            : (existing.event_draft || {}),
+        active_workflow: incoming.active_workflow !== undefined
+            ? incoming.active_workflow
+            : (existing.active_workflow ?? null),
+        session_lifecycle: incoming.session_lifecycle !== undefined
+            ? incoming.session_lifecycle
+            : (existing.session_lifecycle ?? null)
+    };
+}
+
+/**
+ * Applies explicitly provided top-level session columns.
+ */
+function applySessionFields(session, { client_number, client_type, first_name, last_name, email }) {
+    if (client_number !== undefined) session.client_number = client_number;
+    if (client_type !== undefined) session.client_type = client_type;
+    if (first_name !== undefined) session.first_name = first_name;
+    if (last_name !== undefined) session.last_name = last_name;
+    if (email !== undefined) session.email = email;
+}
+
+/**
+ * Logs structured DB/session diagnostics and maps transient DB outages to 503.
+ */
+function handleSessionError(res, context, error, errorMessage) {
+    const errorCode = error?.original?.code || error?.parent?.code || error?.name || 'UNKNOWN_ERROR';
+    console.error(`[CHAT-SESSION] ${context} failed [${errorCode}]:`, error?.message || error);
+
+    const status = DB_UNAVAILABLE_ERRORS.has(error?.name) ? 503 : 500;
+    return res.status(status).json({
+        success: false,
+        error: errorMessage,
+        error_code: errorCode,
+        details: process.env.NODE_ENV === 'production' ? 'Internal server error' : error?.message
+    });
+}
+
 /**
  * SYNC CHAT SESSION (Memory Persistence)
  *
  * Updates the "Vault" (chatsessions row) with the latest Python agent state.
- * Supports the Unified Vault: Client Fields + Event Draft + Contact Draft + Client Draft.
- *
- * FIX v2: Forward ALL incoming metadata keys (e.g. session_lifecycle, client_draft,
- * contact_draft) to the database instead of only the 3 hardcoded keys.
- * Controlled fields (chat_history, event_draft, active_workflow) still use
- * the conditional merge to prevent accidental overwrites.
  */
 exports.syncChatSession = async (req, res) => {
     const {
-        /*tenantId,*/
         threadId,
         client_number,
         client_type,
@@ -23,9 +96,9 @@ exports.syncChatSession = async (req, res) => {
         last_name,
         email,
         metadata: incomingMetadata
-    } = req.body;
+    } = req.body || {};
 
-    const tenantId = req.headers['x-tenant-id'] || req.body.tenantId;	
+    const tenantId = req.headers?.['x-tenant-id'] || req.body?.tenantId;
 
     console.log(`[SYNC] Updating Vault for Tenant: ${tenantId}, Thread: ${threadId}`);
 
@@ -38,40 +111,11 @@ exports.syncChatSession = async (req, res) => {
             return res.status(400).json({ error: "threadId is required" });
         }
 
+        const topLevelFields = { client_number, client_type, first_name, last_name, email };
         let session = await ChatSession.findOne({ where: { tenantId, threadId } });
 
-        // 1. RECOVER EXISTING STATE
-        const existingMetadata = session ? (session.metadata || {}) : {};
-
-        // 2. UNIFIED METADATA MERGE
-        //    FIX: Start by spreading ALL existing keys, then spread ALL incoming keys.
-        //    This ensures Python-written fields like `session_lifecycle`, `client_draft`,
-        //    and `contact_draft` survive the merge and are persisted to the database.
-        //    Controlled fields are then applied with conditional merge logic on top.
-        const updatedMetadata = {
-            ...existingMetadata,                    // Preserve existing stored keys
-            ...(incomingMetadata || {}),            // FIX: Forward ALL incoming Python keys first
-
-            // A: Controlled merge for chat_history
-            chat_history: (incomingMetadata && incomingMetadata.chat_history !== undefined)
-                ? incomingMetadata.chat_history
-                : (existingMetadata.chat_history || []),
-
-            // B: Controlled merge for event_draft
-            event_draft: (incomingMetadata && incomingMetadata.event_draft !== undefined)
-                ? incomingMetadata.event_draft
-                : (existingMetadata.event_draft || {}),
-
-            // C: Controlled merge for active_workflow
-            //    FIX: Use nullish coalescing (??) instead of ||  to allow explicit "null" resets
-            //    from Python. The old || would block a null reset if existingMetadata had a value.
-            active_workflow: (incomingMetadata && incomingMetadata.active_workflow !== undefined)
-                ? incomingMetadata.active_workflow
-                : (existingMetadata.active_workflow ?? null),
-        };
-
-        // 3. DATABASE PERSISTENCE (Safe Merging)
         if (!session) {
+            const updatedMetadata = buildMergedMetadata({}, incomingMetadata);
             try {
                 session = await ChatSession.create({
                     tenantId,
@@ -84,34 +128,27 @@ exports.syncChatSession = async (req, res) => {
                     metadata: updatedMetadata
                 });
             } catch (createError) {
-                if (createError.name === 'SequelizeUniqueConstraintError') {
-                    session = await ChatSession.findOne({ where: { tenantId, threadId } });
-                    if (!session) throw createError;
-                } else {
+                if (createError.name !== 'SequelizeUniqueConstraintError') {
                     throw createError;
                 }
+                session = await ChatSession.findOne({ where: { tenantId, threadId } });
+                if (!session) throw createError;
+
+                applySessionFields(session, topLevelFields);
+                session.metadata = buildMergedMetadata(session.metadata, incomingMetadata);
+                session.changed('metadata', true);
+                await session.save();
             }
         } else {
-            // TOP-LEVEL COLUMN UPDATES (only update if explicitly provided)
-            if (client_number !== undefined) session.client_number = client_number;
-            if (client_type !== undefined) session.client_type = client_type;
-            if (first_name !== undefined) session.first_name = first_name;
-            if (last_name !== undefined) session.last_name = last_name;
-            if (email !== undefined) session.email = email;
-
-            // METADATA SYNC
-            session.metadata = updatedMetadata;
+            applySessionFields(session, topLevelFields);
+            session.metadata = buildMergedMetadata(session.metadata, incomingMetadata);
             session.changed('metadata', true);
             await session.save();
         }
 
-        res.status(200).json(session);
+        return res.status(200).json(session);
     } catch (error) {
-        console.error("CRITICAL SYNC-ERROR:", error);
-        res.status(500).json({
-            error: "Failed to sync session state",
-            details: process.env.NODE_ENV === 'production' ? "Internal server error" : error.message
-        });
+        return handleSessionError(res, 'syncChatSession', error, 'Failed to sync session state');
     }
 };
 
@@ -119,15 +156,11 @@ exports.syncChatSession = async (req, res) => {
  * GET CHAT SESSION (Memory Rehydration)
  *
  * Fetches the latest "Vault" state for a tenant to prevent AI amnesia.
- *
- * FIX v2: Pass ALL stored metadata keys back to Python, not just the 3 hardcoded
- * ones. This ensures `session_lifecycle`, `client_draft`, `contact_draft` and any
- * other keys Python writes are visible on the next rehydration read.
  */
 exports.getChatSession = async (req, res) => {
     try {
-        const { threadId } = req.query;
-        const tenantId = req.headers['x-tenant-id'] || req.query.tenantId;    
+        const { threadId } = req.query || {};
+        const tenantId = req.headers?.['x-tenant-id'] || req.query?.tenantId;
 
         if (!tenantId) {
             return res.status(400).json({ error: "Missing tenantId parameter" });
@@ -138,7 +171,6 @@ exports.getChatSession = async (req, res) => {
 
         const session = await ChatSession.findOne({ where: { tenantId, threadId } });
 
-        // 1. HARD DEFAULTS (For Fresh Sessions)
         if (!session) {
             return res.status(200).json({
                 tenantId,
@@ -148,31 +180,11 @@ exports.getChatSession = async (req, res) => {
                 first_name: null,
                 last_name: null,
                 email: null,
-                metadata: {
-                    chat_history: [],
-                    event_draft: {},
-                    active_workflow: null,
-                    session_lifecycle: null   // Added so Python always gets this key
-                }
+                metadata: buildMergedMetadata({}, {})
             });
         }
 
-        const rawMetadata = session.metadata || {};
-
-        // 2. CLEAN CONTEXT MERGE (Source of Truth)
-        //    FIX: Spread ALL stored metadata keys first, then apply safe defaults for the
-        //    3 controlled keys. This ensures session_lifecycle, client_draft, contact_draft
-        //    and any other Python-written keys survive the roundtrip to the agent.
-        const cleanMetadata = {
-            ...rawMetadata,                                                  // FIX: Pass ALL keys through
-            chat_history: rawMetadata.chat_history || [],                    // Safe default
-            event_draft: rawMetadata.event_draft || {},                      // Safe default
-            active_workflow: rawMetadata.active_workflow ?? null,            // FIX: ?? allows "cleared" or null resets
-            session_lifecycle: rawMetadata.session_lifecycle ?? null         // Added: critical for Python gating
-        };
-
-        // 3. STRUCTURED RESPONSE
-        res.status(200).json({
+        return res.status(200).json({
             id: session.id,
             tenantId: session.tenantId,
             threadId: session.threadId,
@@ -181,14 +193,10 @@ exports.getChatSession = async (req, res) => {
             first_name: session.first_name,
             last_name: session.last_name,
             email: session.email,
-            metadata: cleanMetadata
+            metadata: buildMergedMetadata(session.metadata, {})
         });
     } catch (error) {
-        console.error("CRITICAL GET-SESSION-ERROR:", error);
-        res.status(500).json({
-            error: "Failed to retrieve vault state",
-            details: process.env.NODE_ENV === 'production' ? "Internal server error" : error.message
-        });
+        return handleSessionError(res, 'getChatSession', error, 'Failed to retrieve vault state');
     }
 };
 
@@ -198,8 +206,8 @@ exports.getChatSession = async (req, res) => {
  * Called by Python agent on workflow completion.
  */
 exports.clearChatSession = async (req, res) => {
-    const tenantId = req.headers['x-tenant-id'] || req.query.tenantId || req.body.tenantId;
-    const threadId = req.query.threadId || req.body.threadId;
+    const tenantId = req.headers?.['x-tenant-id'] || req.query?.tenantId || req.body?.tenantId;
+    const threadId = req.query?.threadId || req.body?.threadId;
 
     try {
         if (!tenantId) {
@@ -215,12 +223,9 @@ exports.clearChatSession = async (req, res) => {
             return res.status(404).json({ success: false, message: "Session not found or already cleared." });
         }
 
-        res.status(200).json({ success: true, message: "Session cleared." });
+        return res.status(200).json({ success: true, message: "Session cleared." });
     } catch (error) {
-        res.status(500).json({
-            error: "Failed to clear session",
-            details: process.env.NODE_ENV === 'production' ? "Internal server error" : error.message
-        });
+        return handleSessionError(res, 'clearChatSession', error, 'Failed to clear session');
     }
 };
 
@@ -230,7 +235,7 @@ exports.clearChatSession = async (req, res) => {
  */
 exports.getPendingSessions = async (req, res) => {
     try {
-        const tenantId = req.headers['x-tenant-id'] || req.query.tenantId;
+        const tenantId = req.headers?.['x-tenant-id'] || req.query?.tenantId;
 
         if (!tenantId) {
             return res.status(400).json({ success: false, message: 'tenantId is required' });
@@ -243,24 +248,24 @@ exports.getPendingSessions = async (req, res) => {
 
         // Filter out sessions that are explicitly cleared or completed
         const pendingSessions = allSessions.filter(s => {
-            const workflow = s.metadata?.active_workflow;
-            const lifecycle = s.metadata?.session_lifecycle;
-            return workflow !== 'cleared' && lifecycle !== 'completed';
+            const meta = normalizeMetadata(s.metadata);
+            return meta.active_workflow !== 'cleared' && meta.session_lifecycle !== 'completed';
         });
 
         const tableData = pendingSessions.map(session => {
-            const workflowType = session.metadata?.active_workflow || 'unknown';
+            const meta = normalizeMetadata(session.metadata);
+            const workflowType = meta.active_workflow || 'unknown';
             let draftTitle = 'Unknown Draft';
 
             if (workflowType === 'calendar') {
-                draftTitle = session.metadata?.event_draft?.title
-                    ? `Meeting: ${session.metadata.event_draft.title}`
+                draftTitle = meta.event_draft?.title
+                    ? `Meeting: ${meta.event_draft.title}`
                     : 'Unscheduled Meeting';
             } else if (workflowType === 'client') {
                 const name = [session.first_name, session.last_name].filter(Boolean).join(' ');
                 draftTitle = name ? `Client: ${name}` : 'Client: Details Pending';
             } else if (workflowType === 'contact') {
-                const cd = session.metadata?.contact_draft || {};
+                const cd = meta.contact_draft || {};
                 const name = [cd.first_name, cd.last_name].filter(Boolean).join(' ');
                 draftTitle = name ? `Contact: ${name}` : 'Contact: Details Pending';
             }
@@ -276,10 +281,6 @@ exports.getPendingSessions = async (req, res) => {
 
         return res.status(200).json({ success: true, drafts: tableData });
     } catch (error) {
-        return res.status(500).json({
-            success: false,
-            message: 'Server error',
-            details: process.env.NODE_ENV === 'production' ? "Internal server error" : error.message
-        });
+        return handleSessionError(res, 'getPendingSessions', error, 'Server error');
     }
 };
