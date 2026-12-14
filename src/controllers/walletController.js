@@ -3,7 +3,7 @@ const { apiRequest } = require('../utils/apiHelper');
 const API_VERSION_PREFIX = '/api/v1';
 
 const getCoreApiUrl = (endpoint) => {
-  const baseUrl = (process.env.BASE_URL || '').replace(/\/+$/, '');
+  const baseUrl = (process.env.CORE_BASE_URL || process.env.BASE_URL || '').trim().replace(/\/+$/, '');
   return `${baseUrl}${API_VERSION_PREFIX}${endpoint}`;
 };
 
