@@ -7,6 +7,8 @@ const getCoreApiUrl = (endpoint) => {
   return `${baseUrl}${API_VERSION_PREFIX}${endpoint}`;
 };
 
+const isPlainObject = (val) => Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+
 /**
  * POST /app/v1/wallet/deplete
  * Stateless gateway proxy: forwards AI token consumption from the Python AI service
@@ -44,7 +46,7 @@ exports.trackUsage = async (req, res) => {
       });
     }
 
-    const apiKey = req.headers?.['x-api-key'] || process.env.CORE_API_KEY;
+    const apiKey = process.env.CORE_API_KEY || req.headers?.['x-api-key'];
     const correlationId = req.headers?.['x-correlation-id'] || request_id || null;
     const customHeaders = correlationId ? { 'X-Correlation-ID': String(correlationId) } : {};
     const payload = {
@@ -81,6 +83,16 @@ exports.trackUsage = async (req, res) => {
         success: false,
         message: result.data?.message || result.message || 'Failed to deduct tokens in Core wallet',
         data: result.data?.data ?? result.data ?? null
+      });
+    }
+
+    if (!isPlainObject(result.data)) {
+      console.error('[WALLET-PROXY] trackUsage received non-JSON upstream response');
+      return res.status(502).json({
+        status: 502,
+        success: false,
+        message: 'Core wallet endpoint returned a non-JSON response',
+        data: null
       });
     }
 
@@ -124,7 +136,7 @@ exports.checkSufficientBalance = async (req, res) => {
       });
     }
 
-    const apiKey = req.headers?.['x-api-key'] || process.env.CORE_API_KEY;
+    const apiKey = process.env.CORE_API_KEY || req.headers?.['x-api-key'];
     const correlationId = req.headers?.['x-correlation-id'] || null;
     const customHeaders = correlationId ? { 'X-Correlation-ID': String(correlationId) } : {};
     const params = new URLSearchParams({ tenant_id: String(tenantId) });
@@ -172,6 +184,17 @@ exports.checkSufficientBalance = async (req, res) => {
         success: false,
         error: explicitError || 'wallet_service_unavailable',
         message: result.data?.message || result.message || 'Failed to check wallet balance in Core'
+      });
+    }
+
+    if (!isPlainObject(result.data)) {
+      console.error('[WALLET-PROXY] checkSufficientBalance received non-JSON upstream response');
+      return res.status(502).json({
+        status: 502,
+        success: false,
+        allowed: false,
+        error: 'wallet_invalid_upstream_response',
+        message: 'Core wallet endpoint returned a non-JSON response'
       });
     }
 

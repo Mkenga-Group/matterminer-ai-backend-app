@@ -5,13 +5,21 @@ const { refreshAccessToken } = require('../services/googleOAuth');
 /**
  * Initialize client with Auto-Reconnect Logic
  */
+let client;
+let isHealing = false;
+let lastAuthError = false;
+
+const parsedRedisPort = Number(process.env.REDIS_PORT);
+
 const redisOptions = {
     socket: {
         host: process.env.REDIS_HOST,
+        ...(Number.isInteger(parsedRedisPort) && parsedRedisPort > 0 ? { port: parsedRedisPort } : {}),
         // The password should usually stay at the top level or within socket depending on library version
         // Adding the strategy here prevents the "Socket closed unexpectedly" crash
         reconnectStrategy: (retries) => {
-            const delay = Math.min(retries * 500, 5000); // Backoff up to 5 seconds
+            const maxDelay = lastAuthError ? 30000 : 5000;
+            const delay = Math.min(retries * 500, maxDelay); // Backoff up to 5s (30s on auth error)
             console.warn(`[Redis] Connection lost. Attempting reconnect #${retries} in ${delay}ms...`);
             
             // We return a delay indefinitely instead of capping at 20 attempts.
@@ -23,6 +31,11 @@ const redisOptions = {
     }
 };
 
+const redisUser = process.env.REDIS_USER ? process.env.REDIS_USER.trim() : '';
+if (redisUser && redisUser !== 'null' && redisUser !== 'undefined' && redisUser !== 'false') {
+    redisOptions.username = redisUser;
+}
+
 const pass = process.env.REDIS_PASS ? process.env.REDIS_PASS.trim() : '';
 
 // Only set password if it is actually meaningful. 
@@ -30,9 +43,6 @@ const pass = process.env.REDIS_PASS ? process.env.REDIS_PASS.trim() : '';
 if (pass && pass !== 'redis_pass' && pass !== 'null' && pass !== 'undefined' && pass !== 'false') {
     redisOptions.password = pass;
 }
-
-let client;
-let isHealing = false;
 
 function setupClient(options) {
     const newClient = redis.createClient(options);
@@ -53,6 +63,7 @@ function setupClient(options) {
             client = setupClient(options);
             client.connect().catch(e => console.error('Fallback connect failed:', e));
         } else {
+            lastAuthError = /WRONGPASS|NOAUTH/i.test(err.message || '');
             console.error('Redis Client Error:', err.message);
         }
     });
@@ -62,7 +73,10 @@ function setupClient(options) {
         console.log('Redis Client: Connected');
     });
     newClient.on('reconnecting', () => console.log('Redis Client: Reconnecting...'));
-    newClient.on('ready', () => console.log('Redis Client: Ready and accepting commands'));
+    newClient.on('ready', () => {
+        lastAuthError = false;
+        console.log('Redis Client: Ready and accepting commands');
+    });
 
     return newClient;
 }
