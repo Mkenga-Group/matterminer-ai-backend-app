@@ -10,10 +10,10 @@ const API_VERSION_PREFIX = '/api/v1';
 
 /**
  * Helper to construct versioned Core API URLs (/api/v1/...)
- * Safely strips any trailing slash from BASE_URL to prevent double-slash paths.
+ * Prefers CORE_BASE_URL (with BASE_URL fallback) and strips trailing slashes.
  */
 const getCoreApiUrl = (endpoint) => {
-    const baseUrl = (process.env.BASE_URL || '').replace(/\/+$/, '');
+    const baseUrl = (process.env.CORE_BASE_URL || process.env.BASE_URL || '').trim().replace(/\/+$/, '');
     return `${baseUrl}${API_VERSION_PREFIX}${endpoint}`;
 };
 
