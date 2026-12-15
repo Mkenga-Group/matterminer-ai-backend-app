@@ -300,8 +300,8 @@ exports.createContact = async (req, res) => {
         email: bodyEmail,
         country_code = null,
         phone_number = null,
-        model_type = "App\\Models\\Prospect",
-        model_id = 1,
+        model_type = null,
+        model_id = null,
         active = true,
         featured = false,
         include_in_emails = null
