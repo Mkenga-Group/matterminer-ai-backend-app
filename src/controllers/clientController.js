@@ -1,4 +1,4 @@
-const { Client, ChatSession } = require('../models');
+const { ChatSession } = require('../models');
 
 const { apiRequest } = require('../utils/apiHelper');
 
@@ -15,6 +15,41 @@ const API_VERSION_PREFIX = '/api/v1';
 const getCoreApiUrl = (endpoint) => {
     const baseUrl = (process.env.CORE_BASE_URL || process.env.BASE_URL || '').trim().replace(/\/+$/, '');
     return `${baseUrl}${API_VERSION_PREFIX}${endpoint}`;
+};
+
+/**
+ * Logs safe, structured diagnostics for Core API failures and local exceptions
+ * without exposing headers, API keys, passwords, tokens, or request bodies.
+ */
+const logControllerError = (tag, req, { upstreamStatus = null, upstreamData = null, error = null } = {}) => {
+    console.error(tag, {
+        correlationId: req?.correlationId || null,
+        tenantId: req?.headers?.['x-tenant-id'] || req?.body?.tenantId || req?.query?.tenantId || null,
+        endpoint: req?.originalUrl || null,
+        upstreamStatus,
+        upstreamMessage: upstreamData?.message || null,
+        validationErrors: upstreamData?.errors || null,
+        errorCode: error?.code || error?.name || null,
+        message: error?.message || null
+    });
+};
+
+/**
+ * Logs upstream Core API failures and returns a sanitized error response
+ * preserving existing status-code semantics while surfacing validation errors.
+ */
+const handleUpstreamFailure = (tag, req, res, result, fallbackMessage) => {
+    const upstreamData = result?.data && typeof result.data === 'object' ? result.data : null;
+    logControllerError(tag, req, {
+        upstreamStatus: result?.status ?? null,
+        upstreamData
+    });
+    const statusCode = (result?.status === 401 || result?.status === 403) ? result.status : 400;
+    return res.status(statusCode).json({
+        success: false,
+        message: upstreamData?.message || result?.message || fallbackMessage,
+        ...(upstreamData?.errors ? { errors: upstreamData.errors } : {})
+    });
 };
 
 /**
@@ -64,15 +99,10 @@ const fetchLookupResource = async (req, res, { endpoint, idFieldKey, searchSucce
                 });
             }
         } else {
-            const statusCode = (result?.status === 401 || result?.status === 403) ? result.status : 400;
-            return res.status(statusCode).json({
-                success: false,
-                message: result?.message || errorMessage
-            });
+            return handleUpstreamFailure(`[CORE-${logTag.toUpperCase()}-ERROR]`, req, res, result, errorMessage);
         }
     } catch (error) {
-        // 4. Global Catch for unexpected server errors
-        console.error(`Error in clientController.${logTag}:`, error);
+        logControllerError(`[CORE-${logTag.toUpperCase()}-EXCEPTION]`, req, { error });
         return res.status(500).json({
             success: false,
             error: true,
@@ -160,14 +190,10 @@ exports.createEvent = async (req, res) => {
                 message: result?.message || `Event has been created`
             });
         } else {
-            const statusCode = (result?.status === 401 || result?.status === 403) ? result.status : 400;
-            return res.status(statusCode).json({
-                success: false,
-                message: result?.message || `Failed to create an event`
-            });
+            return handleUpstreamFailure('[CORE-EVENT-ERROR]', req, res, result, 'Failed to create an event');
         }
     } catch (error) {
-        console.error("Error finalizing client:", error);
+        logControllerError('[CORE-EVENT-EXCEPTION]', req, { error });
         return res.status(500).json({
             success: false,
             message: "Failed to save permanent client record."
@@ -250,14 +276,10 @@ exports.createAllDayEvent = async (req, res) => {
                 message: result?.message || `Event has been created`
             });
         } else {
-            const statusCode = (result?.status === 401 || result?.status === 403) ? result.status : 400;
-            return res.status(statusCode).json({
-                success: false,
-                message: result?.message || `Failed to create an event`
-            });
+            return handleUpstreamFailure('[CORE-ALL-DAY-EVENT-ERROR]', req, res, result, 'Failed to create an event');
         }
     } catch (error) {
-        console.error("Error finalizing client:", error);
+        logControllerError('[CORE-ALL-DAY-EVENT-EXCEPTION]', req, { error });
         return res.status(500).json({
             success: false,
             message: "Failed to save permanent client record."
@@ -332,14 +354,10 @@ exports.createContact = async (req, res) => {
                 message: result?.message || `Contact has been created`
             });
         } else {
-            const statusCode = (result?.status === 401 || result?.status === 403) ? result.status : 400;
-            return res.status(statusCode).json({
-                success: false,
-                message: result?.message || `Failed to create a contact`
-            });
+            return handleUpstreamFailure('[CORE-CONTACT-ERROR]', req, res, result, 'Failed to create a contact');
         }
     } catch (error) {
-        console.error("Error finalizing client:", error);
+        logControllerError('[CORE-CONTACT-EXCEPTION]', req, { error });
         return res.status(500).json({
             success: false,
             message: "Failed to save permanent client record."
@@ -449,14 +467,10 @@ exports.createClient = async (req, res) => {
                 message: result?.message || `Client has been created`
             });
         } else {
-            const statusCode = (result?.status === 401 || result?.status === 403) ? result.status : 400;
-            return res.status(statusCode).json({
-                success: false,
-                message: result?.message || `Failed to create a client`
-            });
+            return handleUpstreamFailure('[CORE-CLIENT-ERROR]', req, res, result, 'Failed to create a client');
         }
     } catch (error) {
-        console.error("Error finalizing client:", error);
+        logControllerError('[CORE-CLIENT-EXCEPTION]', req, { error });
         return res.status(500).json({
             success: false,
             message: "Failed to save permanent client record."
@@ -548,14 +562,10 @@ exports.createMatter = async (req, res) => {
                 message: result?.message || `Matter has been created`
             });
         } else {
-            const statusCode = (result?.status === 401 || result?.status === 403) ? result.status : 400;
-            return res.status(statusCode).json({
-                success: false,
-                message: result?.message || `Failed to create a matter`
-            });
+            return handleUpstreamFailure('[CORE-MATTER-ERROR]', req, res, result, 'Failed to create a matter');
         }
     } catch (error) {
-        console.error("Error finalizing client:", error);
+        logControllerError('[CORE-MATTER-EXCEPTION]', req, { error });
         return res.status(500).json({
             success: false,
             message: "Failed to save permanent client record."
@@ -601,13 +611,17 @@ exports.login = async (req, res) => {
                 message: _message
             });
         } else {
+            logControllerError('[CORE-LOGIN-ERROR]', req, {
+                upstreamStatus: result?.status ?? null,
+                upstreamData: { message: result?.data?.message || result?.message || null }
+            });
             return res.status(401).json({
                 success: false,
                 message: result.message
             });
         }
     } catch (error) {
-        console.error("Error authentication:", error);
+        logControllerError('[CORE-LOGIN-EXCEPTION]', req, { error });
         return res.status(500).json({
             success: false,
             access_token: null,
@@ -647,7 +661,7 @@ exports.isLoginSessionValid = async (req, res) => {
             message: "Active access token found"
         });
     } catch (error) {
-        console.error("Error isLoginSessValid:", error);
+        logControllerError('[CORE-SESSION-VALID-EXCEPTION]', req, { error });
         return res.status(500).json({
             success: false,
             message: "No access token."
@@ -697,15 +711,10 @@ exports.searchCountries = async (req, res) => {
                 message: 'Retreived country id successfully'
             });
         } else {
-            const statusCode = (result?.status === 401 || result?.status === 403) ? result.status : 400;
-            return res.status(statusCode).json({
-                success: false,
-                message: result?.message || `Failed get the country id`
-            });
+            return handleUpstreamFailure('[CORE-COUNTRIES-ERROR]', req, res, result, 'Failed get the country id');
         }
     } catch (error) {
-        // 4. Global Catch for unexpected server errors
-        console.error('Error in clientController.searchCountries:', error);
+        logControllerError('[CORE-COUNTRIES-EXCEPTION]', req, { error });
         return res.status(500).json({
             success: false,
             error: true,
@@ -754,15 +763,10 @@ exports.getContactIdByEmail = async (req, res) => {
                 });
             }
         } else {
-            const statusCode = (result?.status === 401 || result?.status === 403) ? result.status : 400;
-            return res.status(statusCode).json({
-                success: false,
-                message: result?.message || `Failed to retrieve contact id`
-            });
+            return handleUpstreamFailure('[CORE-CONTACT-LOOKUP-ERROR]', req, res, result, 'Failed to retrieve contact id');
         }
     } catch (error) {
-        // 4. Global Catch for unexpected server errors
-        console.error('Error in clientController.getContactIdByEmail:', error);
+        logControllerError('[CORE-CONTACT-LOOKUP-EXCEPTION]', req, { error });
         return res.status(500).json({
             success: false,
             error: true,
@@ -900,14 +904,10 @@ exports.createProspect = async (req, res) => {
                 message: result?.message || `Prospect has been created`
             });
         } else {
-            const statusCode = (result?.status === 401 || result?.status === 403) ? result.status : 400;
-            return res.status(statusCode).json({
-                success: false,
-                message: result?.message || `Failed to create prospect`
-            });
+            return handleUpstreamFailure('[CORE-PROSPECT-ERROR]', req, res, result, 'Failed to create prospect');
         }
     } catch (error) {
-        console.error("Error creating prospect:", error);
+        logControllerError('[CORE-PROSPECT-EXCEPTION]', req, { error });
         return res.status(500).json({ success: false, message: "Failed to save permanent prospect record." });
     }
 };
@@ -1051,14 +1051,10 @@ exports.createTask = async (req, res) => {
                 message: result?.message || `Task has been created`
             });
         } else {
-            const statusCode = (result?.status === 401 || result?.status === 403) ? result.status : 400;
-            return res.status(statusCode).json({
-                success: false,
-                message: result?.message || `Failed to create task`
-            });
+            return handleUpstreamFailure('[CORE-TASK-ERROR]', req, res, result, 'Failed to create task');
         }
     } catch (error) {
-        console.error("Error creating task:", error);
+        logControllerError('[CORE-TASK-EXCEPTION]', req, { error });
         return res.status(500).json({
             success: false,
             message: "Failed to save permanent task record."
