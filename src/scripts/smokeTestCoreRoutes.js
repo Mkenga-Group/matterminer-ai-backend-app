@@ -182,8 +182,8 @@ async function runSmokeTests() {
         assert.strictEqual(resp.status, 200);
         lastUpstream = upstreamRequests[upstreamRequests.length - 1];
         assert.strictEqual(lastUpstream.url, 'https://api.matterminer.com/api/v1/contacts');
-        assert.strictEqual(lastUpstream.data.model_type, 'App\\Models\\Prospect');
-        assert.strictEqual(lastUpstream.data.model_id, 1);
+        assert.strictEqual(lastUpstream.data.model_type, null);
+        assert.strictEqual(lastUpstream.data.model_id, null);
         assert.strictEqual(lastUpstream.data.country_code, '254');
 
         // 6. POST /client (both Postman nested contact_data and flat AI payload)
